@@ -2241,6 +2241,8 @@
   let _topicReadLoaded = false;
   let _topicReadState = null; // { v: 1, base: { id, n, at }, topics: { [key]: { id, n, at } } }
   let _topicReadGen = 0;
+  let _tamedViewingKey = "";
+  let _tamedViewingRoot = "";
   let _hasAnyTopicCursorUnread = false;
   let _lastTopicScanKey = "";
   const _topicInViewEntryIds = new Set();
@@ -2498,12 +2500,102 @@
     const ent = opts.wholeTopic ? null : (info.byId?.get(entryId) || null);
     return markTopicRead(th, ent, { ...opts, entries: allEntries, threadInfo: info });
   }
+  function isTamedTopicViewing(th) {
+    if (!th || (!_tamedViewingRoot && !_tamedViewingKey)) return false;
+    if (_tamedViewingRoot && th.rootId === _tamedViewingRoot) return true;
+    const key = topicPrimaryKey(th);
+    return !!(key && _tamedViewingKey && key === _tamedViewingKey);
+  }
+  function holdTamedTopicViewing(th) {
+    if (!th) return false;
+    const nextRoot = th.rootId || "";
+    const nextKey = topicPrimaryKey(th);
+    if (!nextRoot && !nextKey) return false;
+    if (_tamedViewingRoot === nextRoot && _tamedViewingKey === nextKey) return false;
+    _tamedViewingRoot = nextRoot;
+    _tamedViewingKey = nextKey;
+    _topicReadGen++;
+    return true;
+  }
+  function flushTamedTopicViewing(opts = {}) {
+    if (!_tamedViewingRoot && !_tamedViewingKey) return false;
+    _tamedViewingRoot = "";
+    _tamedViewingKey = "";
+    _topicReadGen++;
+    if (!opts.skipRender && thPopList) {
+      const entries = opts.entries || allKnownEntries();
+      const info = opts.threadInfo || computeReplyThreads(entries);
+      renderCollieThreadsMenu(info, entries);
+    }
+    return true;
+  }
+  function markTamedTopicsRead(tamedThreads = null, allEntries = allKnownEntries(), opts = {}) {
+    const entries = Array.isArray(allEntries) ? allEntries : [];
+    ensureTopicReadSeeded(entries);
+    if (!_topicReadState) return 0;
+    const info = opts.threadInfo || computeReplyThreads(entries);
+    const list = Array.isArray(tamedThreads) ? tamedThreads : [];
+    const seen = new Set();
+    let count = 0;
+    let changed = false;
+    for (let i = 0; i < list.length; i++) {
+      const th = list[i];
+      if (!th) continue;
+      const key = topicPrimaryKey(th) || th.rootId || "";
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      const wasUnread = isTopicCursorUnread(th);
+      const wasViewing = isTamedTopicViewing(th);
+      if (wasUnread || wasViewing) count++;
+      if (markTopicRead(th, null, { entries, threadInfo: info, skipRender: true, skipMainSync: true })) {
+        changed = true;
+      }
+    }
+    if (_tamedViewingRoot || _tamedViewingKey) {
+      _tamedViewingRoot = "";
+      _tamedViewingKey = "";
+      changed = true;
+    }
+    if (changed || count > 0) {
+      _topicReadGen++;
+      if (!opts.skipMainSync) {
+        const curN = entryIdNum(readCursorId);
+        if (curN > 0 && _topicReadState && entries.length) {
+          let advId = "";
+          for (let i = 0; i < entries.length; i++) {
+            const e = entries[i];
+            if (!isSubstantiveUnread(e) || entryIdNum(e.id) <= curN) continue;
+            const rid = info?.allMsgToRoot?.get(e.id) || "", t = rid ? info.allThreads?.get(rid) : null;
+            if (!t) break;
+            const em = topicMarkOf(e), tc = topicExplicitCursor(t);
+            if (!em || !tc || isTopicMarkAfter(em, tc)) break;
+            advId = e.id;
+          }
+          if (advId) {
+            commitChatRead(advId);
+            if (computeUnreadInfo(entries, readCursorId).count === 0 && sessionUnreadMarkerId && entryIdNum(readCursorId) >= entryIdNum(sessionUnreadMarkerId)) clearUnreadMarker();
+            updateSuperJump();
+            renderSide();
+          }
+        }
+      }
+      if (!opts.skipRender && thPopList) {
+        renderCollieThreadsMenu(info, entries);
+      }
+    }
+    return count;
+  }
   function markAllTopicsRead(allEntries = allKnownEntries(), opts = {}) {
     const entries = Array.isArray(allEntries) ? allEntries : [];
     ensureTopicReadSeeded(entries);
     if (!_topicReadState) return false;
     const maxMark = maxTopicMarkOf(entries);
     let changed = false;
+    if (_tamedViewingRoot || _tamedViewingKey) {
+      _tamedViewingRoot = "";
+      _tamedViewingKey = "";
+      changed = true;
+    }
     if (maxMark && isTopicMarkAfter(maxMark, _topicReadState.base)) {
       _topicReadState.base = maxMark;
       for (const [k, v] of Object.entries(_topicReadState.topics || {})) {
